@@ -1,0 +1,59 @@
+FROM python:3.11-slim-bookworm
+
+ARG TARGETARCH
+ENV SPARK_VERSION=3.5.3
+ENV HADOOP_VERSION=3
+ENV SPARK_HOME=/opt/spark
+ENV PYSPARK_PYTHON=python3
+ENV PYSPARK_DRIVER_PYTHON=python3
+ENV PATH="${SPARK_HOME}/bin:${SPARK_HOME}/sbin:${PATH}"
+
+# Dépendances système + OpenJDK 17
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-17-jre-headless \
+    curl \
+    wget \
+    ca-certificates \
+    procps \
+    tini \
+    unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/lib/jvm/java-17-openjdk-* /usr/lib/jvm/java-17
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+
+# Installation d'Apache Spark 3.5.3
+RUN curl -fsSL "https://archive.apache.org/dist/spark/spark-${SPARK_VERSION}/spark-${SPARK_VERSION}-bin-hadoop${HADOOP_VERSION}.tgz" -o /tmp/spark.tgz \
+    && tar -xzf /tmp/spark.tgz -C /opt \
+    && mv "/opt/spark-${SPARK_VERSION}-bin-hadoop${HADOOP_VERSION}" "${SPARK_HOME}" \
+    && rm -f /tmp/spark.tgz
+
+# Copie du client MinIO (mc) depuis l'image Chainguard déjà tirée
+COPY --from=cgr.dev/chainguard/minio:latest /usr/bin/mc /usr/local/bin/mc
+
+# Dépendances Python
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
+
+# Pré-téléchargement des JARs Spark (Kafka, Delta Lake 3.2.0, GraphFrames 0.8.3, Hadoop AWS 3.3.4)
+RUN echo 'from pyspark.sql import SparkSession; s = SparkSession.builder.master("local[1]").appName("ivy-prefetch").getOrCreate(); s.stop()' > /tmp/prefetch.py \
+    && spark-submit \
+       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3,io.delta:delta-spark_2.12:3.2.0,graphframes:graphframes:0.8.3-spark3.5-s_2.12,org.apache.hadoop:hadoop-aws:3.3.4 \
+       --repositories https://repos.spark-packages.org/ \
+       /tmp/prefetch.py \
+    && cp -n /root/.ivy2/jars/*.jar "${SPARK_HOME}/jars/" \
+    && rm -f /tmp/prefetch.py \
+    && rm -rf /root/.ivy2
+
+# Extraction du module Python graphframes depuis le JAR vers site-packages
+RUN GF_JAR=$(ls "${SPARK_HOME}/jars/"*graphframes*.jar | head -n 1) \
+    && SITE_PKG=$(python3 -c "import site; print(site.getsitepackages()[0])") \
+    && unzip -q -o "${GF_JAR}" "graphframes/*" -d "${SITE_PKG}"
+
+COPY spark-defaults.conf "${SPARK_HOME}/conf/spark-defaults.conf"
+
+WORKDIR /workspace
+ENTRYPOINT ["/usr/bin/tini", "--"]
